@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import time
+import tempfile
 import asyncio
 import unittest
 from unittest.mock import patch, MagicMock
@@ -940,6 +941,106 @@ class TestLogicFixes(unittest.TestCase):
         self.assertEqual(final_a, "HOLD")
         self.assertTrue(ov)
         self.assertIn("งบ", reason)
+
+    def test_supabase_diff_upsert_and_debounce(self):
+        """Test diff-only Supabase upsert, idle flush skip, and rapid write debouncing"""
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl_file = os.path.join(tmpdir, "user_watchlists.json")
+            pf_file = os.path.join(tmpdir, "user_portfolios.json")
+            al_file = os.path.join(tmpdir, "user_alerts.json")
+            own_file = os.path.join(tmpdir, "portfolio_holdings.json")
+            data_files = {
+                "user_watchlists": wl_file,
+                "user_alerts": al_file,
+                "user_portfolios": pf_file,
+            }
+
+            with discord_bot._supabase_state_lock:
+                prev_hashes = dict(discord_bot._supabase_last_synced_hash)
+                prev_dirty = discord_bot._supabase_sync_dirty
+                prev_seq = discord_bot._supabase_write_seq
+                if discord_bot._supabase_sync_timer is not None:
+                    discord_bot._supabase_sync_timer.cancel()
+                    discord_bot._supabase_sync_timer = None
+                discord_bot._supabase_last_synced_hash.clear()
+                discord_bot._supabase_sync_dirty = False
+
+            try:
+                with patch.object(discord_bot, "USER_WATCHLIST_FILE", wl_file), \
+                     patch.object(discord_bot, "USER_PORTFOLIO_FILE", pf_file), \
+                     patch.object(discord_bot, "USER_ALERT_FILE", al_file), \
+                     patch.object(discord_bot, "PORTFOLIO_FILE", own_file), \
+                     patch.object(discord_bot, "USER_DATA_FILES", data_files), \
+                     patch.object(discord_bot, "DISCORD_OWNER_ID", None), \
+                     patch.object(discord_bot, "_json_mem_cache", {}), \
+                     patch.object(discord_bot, "_SUPABASE_ENABLED", True), \
+                     patch.object(discord_bot, "SUPABASE_URL", "https://example.supabase.co"), \
+                     patch.object(discord_bot, "SUPABASE_KEY", "test-key"), \
+                     patch("discord_bot.urllib.request.urlopen") as mock_urlopen:
+                    mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+                    discord_bot._write_json_local_only(wl_file, {"user_a": ["NVDA"], "user_b": ["AAPL"]})
+                    discord_bot._write_json_local_only(pf_file, {})
+                    discord_bot._write_json_local_only(al_file, {})
+
+                    # 1. Initial upsert sends both users
+                    self.assertTrue(discord_bot._supabase_upsert_all_users())
+                    self.assertEqual(mock_urlopen.call_count, 1)
+                    req1 = mock_urlopen.call_args_list[0].args[0]
+                    rows1 = json.loads(req1.data.decode("utf-8"))
+                    self.assertEqual({r["user_id"] for r in rows1}, {"user_a", "user_b"})
+
+                    # 2. Immediate second call with no changes makes 0 HTTP calls
+                    self.assertTrue(discord_bot._supabase_upsert_all_users())
+                    self.assertEqual(mock_urlopen.call_count, 1)
+
+                    # 3. Changing only user_a sends only user_a
+                    discord_bot._write_json_local_only(wl_file, {"user_a": ["NVDA", "MSFT"], "user_b": ["AAPL"]})
+                    self.assertTrue(discord_bot._supabase_upsert_all_users())
+                    self.assertEqual(mock_urlopen.call_count, 2)
+                    req2 = mock_urlopen.call_args_list[1].args[0]
+                    rows2 = json.loads(req2.data.decode("utf-8"))
+                    self.assertEqual(len(rows2), 1)
+                    self.assertEqual(rows2[0]["user_id"], "user_a")
+                    self.assertEqual(rows2[0]["watchlist"], ["NVDA", "MSFT"])
+
+                    # 4. _flush_supabase_sync makes 0 HTTP calls when not dirty
+                    self.assertFalse(discord_bot._supabase_sync_dirty)
+                    self.assertTrue(discord_bot._flush_supabase_sync())
+                    self.assertEqual(mock_urlopen.call_count, 2)
+
+                    # 5. Rapid writes coalesce into 1 timer, and _flush_supabase_sync flushes cleanly
+                    discord_bot.save_user_watchlists({"user_a": ["NVDA", "MSFT", "TSLA"], "user_b": ["AAPL"]})
+                    first_timer = discord_bot._supabase_sync_timer
+                    self.assertIsNotNone(first_timer)
+                    discord_bot.save_user_watchlists({"user_a": ["NVDA", "MSFT", "AMD"], "user_b": ["AAPL"]})
+                    second_timer = discord_bot._supabase_sync_timer
+                    self.assertIsNotNone(second_timer)
+                    self.assertIsNot(first_timer, second_timer)
+                    self.assertTrue(first_timer.finished.is_set())
+                    self.assertTrue(discord_bot._supabase_sync_dirty)
+
+                    self.assertTrue(discord_bot._flush_supabase_sync())
+                    self.assertIsNone(discord_bot._supabase_sync_timer)
+                    self.assertFalse(discord_bot._supabase_sync_dirty)
+                    self.assertEqual(mock_urlopen.call_count, 3)
+                    req3 = mock_urlopen.call_args_list[2].args[0]
+                    rows3 = json.loads(req3.data.decode("utf-8"))
+                    self.assertEqual(len(rows3), 1)
+                    self.assertEqual(rows3[0]["user_id"], "user_a")
+                    self.assertEqual(rows3[0]["watchlist"], ["NVDA", "MSFT", "AMD"])
+            finally:
+                with discord_bot._supabase_state_lock:
+                    if discord_bot._supabase_sync_timer is not None:
+                        discord_bot._supabase_sync_timer.cancel()
+                        discord_bot._supabase_sync_timer = None
+                    discord_bot._supabase_last_synced_hash.clear()
+                    discord_bot._supabase_last_synced_hash.update(prev_hashes)
+                    discord_bot._supabase_sync_dirty = prev_dirty
+                    discord_bot._supabase_write_seq = prev_seq
 
 if __name__ == '__main__':
     unittest.main()

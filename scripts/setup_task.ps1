@@ -1,6 +1,6 @@
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$batPath = Join-Path $PSScriptRoot "run_scan.bat"
-$action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$batPath`""
+$vbsPath = Join-Path $PSScriptRoot "run_scan.vbs"
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B `"$vbsPath`"" -WorkingDirectory $projectRoot
 
 # Trigger 1: Summary Phase at 07:00 AM (Daily close confirmation & PnL summary)
 $triggerSummary = New-ScheduledTaskTrigger -Daily -At "07:00"
