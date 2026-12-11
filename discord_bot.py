@@ -51,8 +51,9 @@ from bot.portfolio import (
 )
 import bot.alerts as _alerts
 from bot.alerts import (
-    add_user_alert, add_user_alerts_batch, build_alerts_embed, load_user_alerts,
-    parse_alert_pairs, remove_user_alert, save_user_alerts,
+    add_user_alert, add_user_alerts_batch, build_alerts_embed,
+    detect_emergency_signals, load_user_alerts, parse_alert_pairs,
+    remove_user_alert, save_user_alerts,
 )
 import bot.embeds as _embeds
 from bot.embeds import (
@@ -307,17 +308,53 @@ async def on_command_error(ctx, error):
 
 # ==================== BACKGROUND TASKS ====================
 
+_emergency_notified_by_day: dict[str, set[str]] = {}
+
+
+def _extract_price_and_change(data: dict) -> dict | None:
+    if not data:
+        return None
+    hist = data.get("hist")
+    if hist is not None and len(hist) >= 2 and "Close" in hist:
+        closes = hist["Close"].dropna()
+        if len(closes) >= 2:
+            curr = float(closes.iloc[-1])
+            prev = float(closes.iloc[-2])
+            if curr > 0 and prev > 0:
+                return {"price": curr, "change_pct": ((curr - prev) / prev) * 100.0}
+    tech = data.get("tech") or {}
+    curr = float(tech.get("price") or 0)
+    if curr > 0:
+        return {"price": curr, "change_pct": 0.0}
+    return None
+
+
 @tasks.loop(minutes=3)
 async def check_price_alerts_task():
     try:
         alerts = _alerts.load_user_alerts()
+        user_portfolios = _portfolio.load_user_portfolios() or {}
+        owner_id = str(_config.DISCORD_OWNER_ID) if _config.DISCORD_OWNER_ID else ""
+        if owner_id and owner_id not in user_portfolios:
+            owner_port = _portfolio.load_portfolio_data()
+            if owner_port and owner_port.get("holdings"):
+                user_portfolios[owner_id] = owner_port
+
         all_symbols = set()
         for uid, u_alerts in alerts.items():
             for a in u_alerts:
-                if not a.get('triggered', False):
+                if not a.get('triggered', False) and a.get('symbol'):
                     all_symbols.add(a.get('symbol'))
+        for uid, pdata in user_portfolios.items():
+            if uid in _storage._SUPABASE_IGNORED_UIDS:
+                continue
+            for sym in (pdata.get("holdings") or {}).keys():
+                if sym:
+                    all_symbols.add(sym)
+
         if not all_symbols:
             return
+        all_symbols.add("^VIX")
 
         loop = asyncio.get_running_loop()
 
@@ -395,6 +432,54 @@ async def check_price_alerts_task():
                         await channel.send(content=f"<@{uid}> 🔔 **แจ้งเตือนราคาหุ้นแตะเป้าหมาย!**", embed=embed)
                 except Exception as ex:
                     print(f"Error sending alert notification for {sym} to {uid}: {ex}")
+
+        # Emergency Detector: Flash Move (±5% stock / ±2.5% ETF) & VIX Panic (>=28 or +15%)
+        today_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        if today_key not in _emergency_notified_by_day:
+            _emergency_notified_by_day.clear()
+            _emergency_notified_by_day[today_key] = set()
+        notified_today = _emergency_notified_by_day[today_key]
+        vix_info = _extract_price_and_change(fetched_dict.get("^VIX"))
+
+        for uid, pdata in user_portfolios.items():
+            uid_str = str(uid)
+            if uid_str in _storage._SUPABASE_IGNORED_UIDS or not uid_str.isdigit():
+                continue
+            holdings = pdata.get("holdings") or {}
+            user_changes = {}
+            for sym in holdings.keys():
+                info = _extract_price_and_change(fetched_dict.get(sym))
+                if info:
+                    user_changes[sym] = info
+            emergencies = _alerts.detect_emergency_signals(user_changes, vix_info=vix_info)
+            fresh = []
+            for sig in emergencies:
+                dedup_key = f"{uid_str}:{sig['kind']}:{sig['symbol']}"
+                if dedup_key not in notified_today:
+                    notified_today.add(dedup_key)
+                    fresh.append(sig)
+            if fresh:
+                lines = []
+                for sig in fresh:
+                    if sig["kind"] == "VIX_PANIC":
+                        lines.append(f"• **^VIX** พุ่งแตะ **{sig['price']:.2f}** (`{sig['change_pct']:+.2f}%`) — ตลาดผันผวนสูง")
+                    elif sig["kind"] == "FLASH_DROP":
+                        lines.append(f"• **{sig['symbol']}** ร่วงแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
+                    else:
+                        lines.append(f"• **{sig['symbol']}** พุ่งแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
+                em_embed = discord.Embed(
+                    title="🚨 แจ้งเตือนฉุกเฉิน (Emergency Market Move)",
+                    description="\n".join(lines),
+                    color=0xE74C3C,
+                )
+                em_embed.set_footer(text="ตรวจจับอัตโนมัติ (หุ้น ±5% / ETF ±2.5% / VIX ≥ 28 หรือ +15%) • แจ้งสูงสุด 1 ครั้ง/วัน/เหตุการณ์")
+                try:
+                    user = await bot.fetch_user(int(uid_str))
+                    if user:
+                        await user.send(content=f"<@{uid_str}> 🚨 **ตรวจพบความเคลื่อนไหวฉุกเฉินในพอร์ต!**", embed=em_embed)
+                except Exception as em_err:
+                    print(f"Could not send emergency DM to {uid_str}: {em_err}")
+
         _market_data.trim_memory()
     except Exception as e:
         print(f"Error in check_price_alerts_task: {e}")

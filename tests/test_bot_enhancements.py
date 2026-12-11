@@ -1095,5 +1095,32 @@ class TestLogicFixes(unittest.TestCase):
         self.assertEqual(discord_bot.bot.command_prefix, ("!", "/"))
         self.assertIsNotNone(discord_bot.bot.get_command("alert_set"))
 
+    def test_emergency_detector_signals(self):
+        """Test emergency detection for stock ±5%, ETF ±2.5%, and VIX panic"""
+        changes = {
+            "NVDA": {"price": 119.0, "change_pct": -5.4},
+            "AVGO": {"price": 360.0, "change_pct": 5.2},
+            "VOO": {"price": 630.0, "change_pct": -2.7},
+            "MSFT": {"price": 440.0, "change_pct": -1.8},  # normal, ignored
+        }
+        vix = {"price": 29.1, "change_pct": 16.5}
+        sigs = discord_bot.detect_emergency_signals(changes, vix_info=vix)
+        self.assertEqual(len(sigs), 4)
+        self.assertEqual(sigs[0]["kind"], "VIX_PANIC")
+        by_sym = {s["symbol"]: s for s in sigs}
+        self.assertEqual(by_sym["NVDA"]["kind"], "FLASH_DROP")
+        self.assertEqual(by_sym["AVGO"]["kind"], "FLASH_SPIKE")
+        self.assertEqual(by_sym["VOO"]["kind"], "FLASH_DROP")
+        self.assertNotIn("MSFT", by_sym)
+
+        # Normal market should emit zero emergency signals
+        self.assertEqual(
+            discord_bot.detect_emergency_signals(
+                {"NVDA": {"price": 127.0, "change_pct": 1.2}, "VOO": {"price": 650.0, "change_pct": -0.8}},
+                vix_info={"price": 21.0, "change_pct": 3.0},
+            ),
+            [],
+        )
+
 if __name__ == '__main__':
     unittest.main()

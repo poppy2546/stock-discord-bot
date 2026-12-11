@@ -16,6 +16,52 @@ _RE_ALERT_PAIR = re.compile(
     r"([A-Za-z$][A-Za-z0-9._-]{0,14})\s*(?:<=|>=|<|>|=|:|\s)+\$?\s*([0-9]+(?:\.[0-9]+)?)"
 )
 
+EMERGENCY_STOCK_PCT = 5.0
+EMERGENCY_ETF_PCT = 2.5
+EMERGENCY_VIX_LEVEL = 28.0
+EMERGENCY_VIX_SPIKE_PCT = 15.0
+
+
+def detect_emergency_signals(
+    price_changes: dict[str, dict],
+    vix_info: dict | None = None,
+) -> list[dict]:
+    """Detect sudden emergency moves: stock ±5%, ETF ±2.5%, or VIX panic (>=28 or +15%)."""
+    signals: list[dict] = []
+    if vix_info:
+        vix_p = float(vix_info.get("price") or 0)
+        vix_chg = float(vix_info.get("change_pct") or 0)
+        if vix_p >= EMERGENCY_VIX_LEVEL or vix_chg >= EMERGENCY_VIX_SPIKE_PCT:
+            signals.append({
+                "kind": "VIX_PANIC",
+                "symbol": "^VIX",
+                "price": round(vix_p, 2),
+                "change_pct": round(vix_chg, 2),
+                "threshold_pct": EMERGENCY_VIX_SPIKE_PCT,
+            })
+
+    move_signals: list[dict] = []
+    for sym, info in (price_changes or {}).items():
+        if not info:
+            continue
+        price = float(info.get("price") or 0)
+        chg = float(info.get("change_pct") or 0)
+        if price <= 0:
+            continue
+        threshold = EMERGENCY_ETF_PCT if sym in config.ETF_SYMBOLS else EMERGENCY_STOCK_PCT
+        if abs(chg) >= threshold:
+            move_signals.append({
+                "kind": "FLASH_DROP" if chg < 0 else "FLASH_SPIKE",
+                "symbol": sym,
+                "price": round(price, 2),
+                "change_pct": round(chg, 2),
+                "threshold_pct": threshold,
+            })
+
+    move_signals.sort(key=lambda s: abs(s["change_pct"]), reverse=True)
+    signals.extend(move_signals)
+    return signals
+
 
 def parse_alert_pairs(raw_text: str) -> list[tuple[str, float]]:
     """Parse one or more (ticker, price) pairs from free-form / copy-pasted text."""
