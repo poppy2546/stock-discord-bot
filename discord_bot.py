@@ -51,8 +51,8 @@ from bot.portfolio import (
 )
 import bot.alerts as _alerts
 from bot.alerts import (
-    add_user_alert, build_alerts_embed, load_user_alerts,
-    remove_user_alert, save_user_alerts,
+    add_user_alert, add_user_alerts_batch, build_alerts_embed, load_user_alerts,
+    parse_alert_pairs, remove_user_alert, save_user_alerts,
 )
 import bot.embeds as _embeds
 from bot.embeds import (
@@ -80,7 +80,7 @@ from bot.commands_slash import (
 )
 import bot.commands_prefix as _commands_prefix
 from bot.commands_prefix import (
-    cmd_add, cmd_alert, cmd_check, cmd_clear, cmd_compare, cmd_help,
+    cmd_add, cmd_alert, cmd_alert_set, cmd_check, cmd_clear, cmd_compare, cmd_help,
     cmd_history, cmd_macro, cmd_playbook, cmd_portfolio, cmd_price,
     cmd_remove, cmd_restart, cmd_scan, cmd_status, cmd_sync, cmd_wl,
 )
@@ -208,7 +208,7 @@ class StockAdvisorBot(commands.Bot):
         intents.dm_messages = True
         intents.message_content = True
         super().__init__(
-            command_prefix="!",
+            command_prefix=("!", "/"),
             intents=intents,
             help_command=None,
             max_messages=None,

@@ -6,6 +6,14 @@ import pandas as pd
 import yfinance as yf
 
 from scanner.data_fetcher import _retry_call, get_session
+from scanner.sectors import (
+    _to_finite,
+    get_sector_profile,
+    score_balance_risk,
+    score_etf_profile,
+    score_fundamentals,
+    score_valuation,
+)
 
 MACRO_TICKERS = ['^GSPC', '^NDX', '^VIX', '^TNX', 'THB=X']  # SP500, Nasdaq, VIX, 10Y Yield, USD/THB
 
@@ -418,153 +426,98 @@ def _extract_earnings_days_away(info: dict):
     return None
 
 
-def analyze_fundamentals_and_valuation(ticker_obj, is_etf=False, info=None):
+def _build_etf_result(sym, info=None, macro=None):
+    category = info.get('category', 'Index') if isinstance(info, dict) and info else 'Index'
+    fund_score, val_score, risk_score, portfolio_fit = score_etf_profile(sym, info=info, macro=macro)
+    return {
+        'is_etf': True,
+        'sector_raw': 'ETF',
+        'industry': category,
+        'fund_score': fund_score,
+        'val_score': val_score,
+        'risk_score': risk_score,
+        'portfolio_fit': portfolio_fit,
+        'fwd_pe': 'N/A',
+        'peg': 'N/A',
+        'rev_growth': 'N/A',
+        'market_cap': 0,
+        'earnings_days': None,
+        'earnings_soon': False,
+    }
+
+
+def analyze_fundamentals_and_valuation(ticker_obj, is_etf=False, info=None, ticker_sym=None, macro=None):
     """Single source of truth for Fundamental (30), Valuation (20), Risk (10), Portfolio Fit (5), and Earnings Risk."""
+    sym = ticker_sym if isinstance(ticker_sym, str) and ticker_sym else ""
+    if not sym and isinstance(info, dict):
+        info_sym = info.get('symbol')
+        if isinstance(info_sym, str) and info_sym:
+            sym = info_sym
+    if not sym:
+        obj_sym = getattr(ticker_obj, 'ticker', None)
+        if isinstance(obj_sym, str) and obj_sym:
+            sym = obj_sym
+
     if is_etf:
-        category = (info or {}).get('category', 'Index') if info else 'Index'
-        return {
-            'is_etf': True,
-            'sector_raw': 'ETF',
-            'industry': category,
-            'fund_score': 25,
-            'val_score': 16,
-            'risk_score': 9,
-            'portfolio_fit': 5,
-            'fwd_pe': 'N/A',
-            'peg': 'N/A',
-            'rev_growth': 'N/A',
-            'market_cap': 0,
-            'earnings_days': None,
-            'earnings_soon': False,
-        }
+        return _build_etf_result(sym, info=info, macro=macro)
 
     if info is None:
         try:
             info = ticker_obj.info or {}
         except Exception:
             info = {}
+    if not isinstance(info, dict):
+        info = {}
+    if not sym:
+        info_sym = info.get('symbol')
+        if isinstance(info_sym, str) and info_sym:
+            sym = info_sym
 
     q_type = str(info.get('quoteType', '')).upper()
     if q_type == 'ETF':
-        category = info.get('category', 'Index')
-        return {
-            'is_etf': True,
-            'sector_raw': 'ETF',
-            'industry': category,
-            'fund_score': 25,
-            'val_score': 16,
-            'risk_score': 9,
-            'portfolio_fit': 5,
-            'fwd_pe': 'N/A',
-            'peg': 'N/A',
-            'rev_growth': 'N/A',
-            'market_cap': 0,
-            'earnings_days': None,
-            'earnings_soon': False,
-        }
+        return _build_etf_result(sym, info=info, macro=macro)
 
     sec_raw = info.get('sector', 'US Equities')
     industry = info.get('industry', 'Equities')
-    rev_growth = info.get('revenueGrowth', None)
-    earnings_growth = info.get('earningsGrowth', None)
-    fwd_pe = info.get('forwardPE', None)
-    peg = info.get('pegRatio', None)
-    total_debt = info.get('totalDebt', 0) or 0
-    fcf = info.get('freeCashflow', None)
-    pm = info.get('profitMargins', None)
-    roe = info.get('returnOnEquity', None)
-    mcap = info.get('marketCap', 0) or 0
+    rev_growth = _to_finite(info.get('revenueGrowth'))
+    earnings_growth = _to_finite(info.get('earningsGrowth'))
+    profit_margins = _to_finite(info.get('profitMargins'))
+    roe = _to_finite(info.get('returnOnEquity'))
+    fwd_pe = _to_finite(info.get('forwardPE'))
+    peg = _to_finite(info.get('pegRatio'))
+    pb = _to_finite(info.get('priceToBook'))
+    fcf = _to_finite(info.get('freeCashflow'))
+    total_debt = max(0.0, _to_finite(info.get('totalDebt')) or 0.0)
+    mcap = max(0.0, _to_finite(info.get('marketCap')) or 0.0)
 
-    rev_g = float(rev_growth) if rev_growth is not None else 0.0
-    earn_g = float(earnings_growth) if earnings_growth is not None else 0.0
-    pm_v = float(pm) if pm is not None else 0.0
-    roe_v = float(roe) if roe is not None else 0.0
-    missing_all_fund = (rev_growth is None and earnings_growth is None and pm is None and roe is None)
-
-    # 1. Fundamental Score (Max 30) - Sector Adaptive + Profitability & Negative-Growth Penalties
-    fund_score = 12  # calibrated base (prevents weak/missing data from scoring 15+ free)
-    if sec_raw == 'Financial Services':
-        if roe_v > 0.15: fund_score += 8
-        elif roe_v > 0.10: fund_score += 4
-        elif roe is not None and roe_v < 0.05: fund_score -= 3
-        if pm_v > 0.20: fund_score += 7
-        elif pm_v > 0.10: fund_score += 4
-        elif pm is not None and pm_v < 0: fund_score -= 4
-        if rev_g > 0.05: fund_score += 3
-        elif rev_g < -0.05: fund_score -= 2
-    elif sec_raw in ['Consumer Defensive', 'Utilities', 'Healthcare']:
-        if rev_g > 0.10: fund_score += 6
-        elif rev_g > 0.04: fund_score += 4
-        elif rev_g < -0.03: fund_score -= 3
-        if earn_g > 0.10: fund_score += 6
-        elif earn_g > 0.05: fund_score += 3
-        elif earn_g < -0.05: fund_score -= 3
-        if roe_v > 0.15: fund_score += 3
-        if pm_v > 0.12: fund_score += 3
-        elif pm is not None and pm_v < 0: fund_score -= 4
+    trail_div = _to_finite(info.get('trailingAnnualDividendYield'))
+    if trail_div is not None and trail_div >= 0:
+        div_yield = trail_div
     else:
-        # Tech, Consumer Cyclical, Industrials, Energy, Materials
-        if rev_g > 0.20: fund_score += 7
-        elif rev_g > 0.10: fund_score += 4
-        elif rev_g > 0: fund_score += 2
-        elif rev_g < -0.05: fund_score -= 4
-        elif rev_g < 0: fund_score -= 2
+        raw_div = _to_finite(info.get('dividendYield'))
+        if raw_div is not None and raw_div >= 0:
+            div_yield = raw_div / 100.0 if raw_div > 0.15 else raw_div
+        else:
+            div_yield = None
 
-        if earn_g > 0.20: fund_score += 7
-        elif earn_g > 0.10: fund_score += 4
-        elif earn_g > 0: fund_score += 1
-        elif earn_g < -0.10: fund_score -= 4
-        elif earn_g < 0: fund_score -= 2
-
-        # Profitability & capital efficiency check
-        if pm_v > 0.20: fund_score += 4
-        elif pm_v > 0.10: fund_score += 2
-        elif pm is not None and pm_v < 0: fund_score -= 4
-        if roe_v > 0.20 and pm_v > 0: fund_score += 2
-
-    if missing_all_fund:
-        fund_score = min(fund_score, 12)
-    fund_score = max(0, min(30, fund_score))
-
-    # 2. Valuation Score (Max 20) - Sector Adaptive Benchmarks + Extreme P/E Sanity Check
-    val_score = 9  # calibrated base
-    pe_bench = 18 if sec_raw in ['Financial Services', 'Energy'] else (28 if sec_raw in ['Consumer Defensive', 'Utilities'] else 35)
-    if peg is not None and 0 < peg < 100:
-        if peg < 1.2: val_score += 9
-        elif peg < 1.6: val_score += 7
-        elif peg <= 2.2: val_score += 4
-        elif peg > 3.5: val_score -= 4
-        elif peg > 2.8: val_score -= 2
-        # Cross-check extreme Forward P/E even if PEG looks low
-        if fwd_pe is not None and fwd_pe > pe_bench * 1.8:
-            val_score -= 2
-    elif fwd_pe is not None and fwd_pe > 0:
-        if fwd_pe < pe_bench * 0.75: val_score += 8
-        elif fwd_pe < pe_bench * 0.95: val_score += 5
-        elif fwd_pe <= pe_bench * 1.15: val_score += 2
-        elif fwd_pe > pe_bench * 1.6: val_score -= 4
-        elif fwd_pe > pe_bench * 1.35: val_score -= 2
-    elif fwd_pe is not None and fwd_pe < 0:
-        val_score -= 4  # Negative forward earnings
-    val_score = max(0, min(20, val_score))
-
-    # 3. Debt & Balance Sheet Risk Score (Max 10) - Penalizes Negative FCF (Cash Burn)
-    risk_score = 6
-    if sec_raw == 'Financial Services':
-        if roe_v > 0.12: risk_score = 9
-        elif roe_v > 0.06: risk_score = 7
-        elif roe is not None and roe_v <= 0: risk_score = 3
-    elif fcf is not None:
-        if fcf > 0:
-            debt_fcf = total_debt / (fcf + 1e-9)
-            if debt_fcf < 2.0: risk_score += 4
-            elif debt_fcf < 3.5: risk_score += 2
-            elif debt_fcf > 6.0: risk_score -= 3
-            elif debt_fcf > 4.5: risk_score -= 1
-        elif fcf < 0:
-            # Cash-burning company
-            risk_score = 2 if total_debt > 0 else 3
-    risk_score = max(0, min(10, risk_score))
+    missing_all_fund = (rev_growth is None and earnings_growth is None and profit_margins is None and roe is None)
+    metrics = {
+        'rev_growth': rev_growth,
+        'earnings_growth': earnings_growth,
+        'profit_margins': profit_margins,
+        'roe': roe,
+        'div_yield': div_yield,
+        'missing_all_fund': missing_all_fund,
+        'peg': peg,
+        'fwd_pe': fwd_pe,
+        'pb': pb,
+        'fcf': fcf,
+        'total_debt': total_debt,
+    }
+    profile = get_sector_profile(sec_raw, industry=industry)
+    fund_score = score_fundamentals(metrics, profile)
+    val_score = score_valuation(metrics, profile)
+    risk_score = score_balance_risk(metrics, profile)
 
     # 4. Portfolio Fit (Max 5) - Scale & Moat Stability
     if mcap > 200e9:
@@ -576,6 +529,7 @@ def analyze_fundamentals_and_valuation(ticker_obj, is_etf=False, info=None):
 
     earnings_days = _extract_earnings_days_away(info)
     earnings_soon = bool(earnings_days is not None and earnings_days <= 7)
+    rev_g = rev_growth if rev_growth is not None else 0.0
 
     return {
         'is_etf': False,
@@ -587,7 +541,7 @@ def analyze_fundamentals_and_valuation(ticker_obj, is_etf=False, info=None):
         'portfolio_fit': fit,
         'fwd_pe': round(fwd_pe, 1) if fwd_pe else 'N/A',
         'peg': round(peg, 2) if peg else 'N/A',
-        'rev_growth': f"{round(rev_g*100, 1)}%" if rev_growth is not None else 'N/A',
+        'rev_growth': f"{round(rev_g * 100, 1)}%" if rev_growth is not None else 'N/A',
         'market_cap': mcap,
         'earnings_days': earnings_days,
         'earnings_soon': earnings_soon,

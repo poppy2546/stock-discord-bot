@@ -62,7 +62,7 @@ from scanner.scoring import (
 )
 
 # Config
-WATCHLIST = ['VOO', 'QQQM', 'NVDA', 'TSM', 'AVGO', 'AMZN', 'GOOGL', 'MSFT']
+WATCHLIST = ['VOO', 'QQQM', 'SCHD', 'XLV', 'NVDA', 'TSM', 'AVGO', 'AMZN', 'GOOGL', 'MSFT']
 
 # Calculate exact Semi Exposure from verified Dime! holdings
 if PORTFOLIO_HOLDINGS:
@@ -90,7 +90,7 @@ def main():
 
     def _eval_one(ticker_sym):
         try:
-            is_etf = ticker_sym in ['VOO', 'QQQM']
+            is_etf = ticker_sym in ['VOO', 'QQQM', 'SCHD', 'XLV']
             hist = hists.get(ticker_sym)
             if hist is None or hist.empty:
                 return ticker_sym, None, "ดึงข้อมูลราคาไม่ได้ / ข้อมูลว่าง"

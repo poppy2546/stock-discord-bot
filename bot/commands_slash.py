@@ -476,14 +476,20 @@ async def slash_port_clear(interaction: discord.Interaction):
     )
 
 
-@app_commands.command(name="alert_set", description="ตั้งแจ้งเตือนราคาหุ้นเป้าหมาย (แจ้งเตือนผ่าน Discord เมื่อราคาแตะเป้า)")
+@app_commands.command(name="alert_set", description="ตั้งแจ้งเตือนราคาหุ้น (ใส่ทีละตัว หรือวางหลายตัวในช่อง ticker เช่น MSFT 435, TSM 315)")
 @app_commands.autocomplete(ticker=ticker_autocomplete)
-@app_commands.describe(ticker="ชื่อย่อหุ้น เช่น NVDA, AAPL", target_price="ราคาเป้าหมายในสกุล USD เช่น 250.0")
-async def slash_alert_set(interaction: discord.Interaction, ticker: str, target_price: float):
+@app_commands.describe(
+    ticker="ชื่อย่อหุ้น เช่น NVDA หรือวางหลายรายการ เช่น MSFT 435, TSM 315",
+    target_price="ราคาเป้าหมาย USD (เว้นว่างได้ถ้าวางราคาไว้ในช่อง ticker แล้ว)",
+)
+async def slash_alert_set(interaction: discord.Interaction, ticker: str, target_price: float | None = None):
     await interaction.response.defer(ephemeral=True)
     user_id = str(interaction.user.id)
     loop = asyncio.get_running_loop()
-    ok, msg = await loop.run_in_executor(config._executor, alerts.add_user_alert, user_id, interaction.channel_id, ticker, target_price)
+    if target_price is not None:
+        _, msg = await loop.run_in_executor(config._executor, alerts.add_user_alert, user_id, interaction.channel_id, ticker, target_price)
+    else:
+        _, msg = await loop.run_in_executor(config._executor, alerts.add_user_alerts_batch, user_id, interaction.channel_id, ticker)
     await interaction.followup.send(msg, ephemeral=True)
 
 

@@ -1,10 +1,75 @@
 import datetime
+import re
 
 import discord
 
 import bot.config as config
 import bot.market_data as market_data
 import bot.storage_supabase as storage
+
+_RE_THOUSAND_COMMA = re.compile(r"(?<=\d),(?=\d{3}\b)")
+_RE_ALERT_LEAD = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:[/!]?(?:alert_set|alerts?|set|add)\b\s*)+",
+    re.IGNORECASE,
+)
+_RE_ALERT_PAIR = re.compile(
+    r"([A-Za-z$][A-Za-z0-9._-]{0,14})\s*(?:<=|>=|<|>|=|:|\s)+\$?\s*([0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def parse_alert_pairs(raw_text: str) -> list[tuple[str, float]]:
+    """Parse one or more (ticker, price) pairs from free-form / copy-pasted text."""
+    if not raw_text:
+        return []
+    normalized = _RE_THOUSAND_COMMA.sub("", str(raw_text))
+    pairs: list[tuple[str, float]] = []
+    seen: set[tuple[str, float]] = set()
+    for segment in re.split(r"[\r\n,;]+", normalized):
+        cleaned = _RE_ALERT_LEAD.sub("", segment).strip()
+        if not cleaned:
+            continue
+        for match in _RE_ALERT_PAIR.finditer(cleaned):
+            sym = config.clean_ticker(match.group(1))
+            if not sym:
+                continue
+            try:
+                price = round(float(match.group(2)), 2)
+            except ValueError:
+                continue
+            if not config._is_valid_number(price):
+                continue
+            key = (sym, price)
+            if key not in seen:
+                seen.add(key)
+                pairs.append(key)
+    return pairs
+
+
+def add_user_alerts_batch(user_id_str, channel_id, raw_text: str, current_price=None) -> tuple[int, str]:
+    pairs = parse_alert_pairs(raw_text)
+    if not pairs:
+        return (
+            0,
+            "⚠️ ไม่พบคู่หุ้นและราคาที่ถูกต้อง — ตัวอย่างการวาง:\n"
+            "`!alert set MSFT 435, TSM 315, GOOGL 260`\n"
+            "หรือวางหลายบรรทัด เช่น `/alert_set MSFT 435` แล้วขึ้นบรรทัดใหม่",
+        )
+    if len(pairs) > 20:
+        return 0, "⚠️ ตั้งแจ้งเตือนได้ไม่เกินครั้งละ 20 รายการครับ"
+    if len(pairs) == 1:
+        sym, price = pairs[0]
+        ok, msg = add_user_alert(user_id_str, channel_id, sym, price, current_price=current_price)
+        return (1 if ok else 0), msg
+
+    success_cnt = 0
+    lines = []
+    for sym, price in pairs:
+        ok, msg = add_user_alert(user_id_str, channel_id, sym, price, current_price=current_price)
+        if ok:
+            success_cnt += 1
+        lines.append(msg)
+    header = f"🔔 ตั้งแจ้งเตือนแบบกลุ่มเสร็จสิ้น (**{success_cnt}/{len(pairs)}** รายการ):"
+    return success_cnt, header + "\n" + "\n".join(lines)
 
 
 # ==================== PRICE ALERT STORAGE & HELPERS ====================

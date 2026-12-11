@@ -1,5 +1,7 @@
-SEMI_TICKERS = {'NVDA', 'TSM', 'AVGO'}
-TRUE_SEMI_CAP = 0.45
+from scanner.sectors import SECTOR_CAPS, _to_finite
+
+SEMI_TICKERS = set(SECTOR_CAPS["Semi"]["tickers"])
+TRUE_SEMI_CAP = float(SECTOR_CAPS["Semi"]["cap"])
 
 
 def apply_relative_strength(tech, macro):
@@ -192,7 +194,7 @@ def compute_entry_zone(tech):
     }
 
 
-def decide_action(ticker_sym, total_score, tech, fund_val, macro, is_etf, semi_exposure=None):
+def decide_action(ticker_sym, total_score, tech, fund_val, macro, is_etf, semi_exposure=None, sector_exposures=None):
     """กฎตัดสิน BUY/HOLD/WAIT ชุดเดียว ใช้ร่วมกันทั้ง scan_stocks และ discord_bot
     คืนค่า (hurdle, raw_action, final_action, override_applied, override_reason)"""
     hurdle = macro['hurdle']
@@ -231,35 +233,49 @@ def decide_action(ticker_sym, total_score, tech, fund_val, macro, is_etf, semi_e
     max_ema_dist = 10.0 if is_momentum_leader else 8.0
     max_rsi = 80.0 if is_momentum_leader else 75.0
 
-    # PORTFOLIO OVERRIDE RULE (กลุ่มชิปเกินเพดาน)
-    if ticker_sym in SEMI_TICKERS and semi_exposure is not None and semi_exposure >= TRUE_SEMI_CAP:
-        final_action, override_reason = "HOLD", f"กลุ่มชิปเกินเพดาน {TRUE_SEMI_CAP * 100:.0f}%"
-    # EARNINGS BLACKOUT GUARD (เกมรับ: เลี่ยงเปิดไม้เต็มก่อนประกาศงบ <= 5 วัน ป้องกันความเสี่ยง Gap ข้ามคืน)
-    elif (not is_etf and fund_val.get('earnings_days') is not None
-          and 0 <= int(fund_val['earnings_days']) <= 5):
-        final_action, override_reason = "HOLD", f"ใกล้ประกาศงบใน {int(fund_val['earnings_days'])} วัน (เลี่ยงความเสี่ยง Gap ข้ามคืน)"
-    # BSL FAKEOUT OVERRIDE (ห้ามซื้อหุ้นที่กำลังติดกับดัก BSL Sweep ในโซนราคาสูง)
-    elif tech.get('bsl_sweep', False) and rsi >= 65:
-        final_action, override_reason = "WAIT", "เกิด BSL Sweep (ติดกับดักราคายอดดอย ห้ามไล่ราคา)"
-    # BEARISH RSI DIVERGENCE OVERRIDE (เกมรับ: ราคาทำ High ใหม่แต่ RSI แผ่วลง ห้ามไล่ซื้อ)
-    elif tech.get('bearish_divergence', False) and rsi >= 60:
-        final_action, override_reason = "HOLD", "เกิด Bearish RSI Divergence (ราคาทำ High ใหม่แต่โมเมนตัมแผ่ว)"
-    # OVEREXTENSION FILTER (ผ่อนผันถึง 10% เฉพาะ Stage 2 + RS Leader)
-    elif tech.get('ema_dist', 0) > max_ema_dist:
-        final_action, override_reason = "WAIT", f"ราคา Overextended ห่าง EMA20 +{tech.get('ema_dist', 0):.1f}% (เกินเกณฑ์ {max_ema_dist:.0f}%)"
-    # RSI OVERBOUGHT FILTER (ผ่อนผันถึง 75 เฉพาะ Stage 2 + RS Leader)
-    elif rsi >= max_rsi:
-        final_action, override_reason = "HOLD", f"RSI Overbought ({rsi:.1f} >= {max_rsi:.0f} เสี่ยงย่อพักฐาน)"
-    # DOWNTREND DEFENSE FILTER (ห้ามรับมีดเมื่อราคาอยู่ต่ำกว่าทั้ง EMA50 และ EMA200)
-    # ข้ามเมื่อไม่มีข้อมูล EMA200 (ema200 <= 0), Core ETF, Absorption Climax หรือ RSI < 28
-    elif (ema200 > 0 and price < ema50 and price < ema200
-          and not is_etf and not tech.get('absorption_climax', False) and rsi >= 28):
-        final_action, override_reason = "WAIT", "แนวโน้มขาลง (ราคาหลุดต่ำกว่าทั้ง EMA50 และ EMA200)"
-    # ASYMMETRIC R:R GATEKEEPER (เกมรับ: ไม่เข้าเทรดหุ้นรายตัวถ้า R:R ต่ำกว่า 1.2:1)
-    elif not is_etf and tech.get('atr', 0) > 0:
-        ent_check = compute_entry_zone(tech)
-        if ent_check.get('rr_ratio', 2.0) < 1.2:
-            final_action, override_reason = "HOLD", f"R:R ต่ำกว่าเกณฑ์คุ้มเสี่ยง ({ent_check['rr_ratio']:.1f}:1 < 1.2:1)"
+    # PORTFOLIO OVERRIDE RULE (เพดานสัดส่วนรายกลุ่มจาก SECTOR_CAPS)
+    exposures = sector_exposures if isinstance(sector_exposures, dict) else {}
+    for cap_name, cfg in SECTOR_CAPS.items():
+        raw_exp = semi_exposure if (cap_name == "Semi" and semi_exposure is not None) else exposures.get(cap_name)
+        exp = _to_finite(raw_exp)
+        if exp is None:
+            continue
+        cap_val = float(TRUE_SEMI_CAP if cap_name == "Semi" else cfg["cap"])
+        tickers = SEMI_TICKERS if cap_name == "Semi" else cfg.get("tickers", ())
+        sectors = cfg.get("sectors", ())
+        in_group = (ticker_sym in tickers) or (not is_etf and (fund_val or {}).get("sector_raw") in sectors)
+        if in_group and exp >= cap_val:
+            label = cfg.get("label", cap_name)
+            final_action, override_reason = "HOLD", f"{label}เกินเพดาน {cap_val * 100:.0f}%"
+            break
+
+    if not override_reason:
+        # EARNINGS BLACKOUT GUARD (เกมรับ: เลี่ยงเปิดไม้เต็มก่อนประกาศงบ <= 5 วัน ป้องกันความเสี่ยง Gap ข้ามคืน)
+        if (not is_etf and fund_val.get('earnings_days') is not None
+              and 0 <= int(fund_val['earnings_days']) <= 5):
+            final_action, override_reason = "HOLD", f"ใกล้ประกาศงบใน {int(fund_val['earnings_days'])} วัน (เลี่ยงความเสี่ยง Gap ข้ามคืน)"
+        # BSL FAKEOUT OVERRIDE (ห้ามซื้อหุ้นที่กำลังติดกับดัก BSL Sweep ในโซนราคาสูง)
+        elif tech.get('bsl_sweep', False) and rsi >= 65:
+            final_action, override_reason = "WAIT", "เกิด BSL Sweep (ติดกับดักราคายอดดอย ห้ามไล่ราคา)"
+        # BEARISH RSI DIVERGENCE OVERRIDE (เกมรับ: ราคาทำ High ใหม่แต่ RSI แผ่วลง ห้ามไล่ซื้อ)
+        elif tech.get('bearish_divergence', False) and rsi >= 60:
+            final_action, override_reason = "HOLD", "เกิด Bearish RSI Divergence (ราคาทำ High ใหม่แต่โมเมนตัมแผ่ว)"
+        # OVEREXTENSION FILTER (ผ่อนผันถึง 10% เฉพาะ Stage 2 + RS Leader)
+        elif tech.get('ema_dist', 0) > max_ema_dist:
+            final_action, override_reason = "WAIT", f"ราคา Overextended ห่าง EMA20 +{tech.get('ema_dist', 0):.1f}% (เกินเกณฑ์ {max_ema_dist:.0f}%)"
+        # RSI OVERBOUGHT FILTER (ผ่อนผันถึง 75 เฉพาะ Stage 2 + RS Leader)
+        elif rsi >= max_rsi:
+            final_action, override_reason = "HOLD", f"RSI Overbought ({rsi:.1f} >= {max_rsi:.0f} เสี่ยงย่อพักฐาน)"
+        # DOWNTREND DEFENSE FILTER (ห้ามรับมีดเมื่อราคาอยู่ต่ำกว่าทั้ง EMA50 และ EMA200)
+        # ข้ามเมื่อไม่มีข้อมูล EMA200 (ema200 <= 0), Core ETF, Absorption Climax หรือ RSI < 28
+        elif (ema200 > 0 and price < ema50 and price < ema200
+              and not is_etf and not tech.get('absorption_climax', False) and rsi >= 28):
+            final_action, override_reason = "WAIT", "แนวโน้มขาลง (ราคาหลุดต่ำกว่าทั้ง EMA50 และ EMA200)"
+        # ASYMMETRIC R:R GATEKEEPER (เกมรับ: ไม่เข้าเทรดหุ้นรายตัวถ้า R:R ต่ำกว่า 1.2:1)
+        elif not is_etf and tech.get('atr', 0) > 0:
+            ent_check = compute_entry_zone(tech)
+            if ent_check.get('rr_ratio', 2.0) < 1.2:
+                final_action, override_reason = "HOLD", f"R:R ต่ำกว่าเกณฑ์คุ้มเสี่ยง ({ent_check['rr_ratio']:.1f}:1 < 1.2:1)"
 
     override_applied = final_action != raw_action
     return hurdle, raw_action, final_action, override_applied, override_reason

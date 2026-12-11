@@ -297,7 +297,7 @@ async def cmd_portfolio(ctx, action: str = "", ticker: str = "", shares: str = "
 
 
 @commands.command(name="alert", aliases=["alerts"])
-async def cmd_alert(ctx, action: str = "list", ticker: str = "", target_price: str = ""):
+async def cmd_alert(ctx, action: str = "list", *, args: str = ""):
     action = action.lower().strip()
     user_id = str(ctx.author.id)
     if action in ["list", "show"]:
@@ -305,19 +305,14 @@ async def cmd_alert(ctx, action: str = "list", ticker: str = "", target_price: s
         view = views.AlertsView(user_id, ctx.author.display_name)
         await ctx.send(embed=embed, view=view)
     elif action in ["set", "add"]:
-        if not ticker or not target_price:
-            await ctx.send("⚠️ วิธีใช้: `!alert set <ticker> <target_price>` เช่น `!alert set NVDA 250`")
+        if not args.strip():
+            await ctx.send("⚠️ วิธีใช้: `!alert set NVDA 250` หรือวางหลายตัวพร้อมกัน เช่น `!alert set MSFT 435, TSM 315`")
             return
-        try:
-            val = float(target_price.replace("$", "").replace(",", ""))
-            if not config._is_valid_number(val):
-                raise ValueError()
-            loop = asyncio.get_running_loop()
-            ok, msg = await loop.run_in_executor(config._executor, alerts.add_user_alert, user_id, ctx.channel.id, ticker, val)
-            await ctx.send(msg)
-        except ValueError:
-            await ctx.send("❌ ราคาเป้าหมายต้องเป็นตัวเลขที่มากกว่า 0 เช่น `250.50`")
+        loop = asyncio.get_running_loop()
+        _, msg = await loop.run_in_executor(config._executor, alerts.add_user_alerts_batch, user_id, ctx.channel.id, args)
+        await ctx.send(msg)
     elif action in ["remove", "rm", "del", "delete"]:
+        ticker = args.strip()
         if not ticker:
             await ctx.send("⚠️ วิธีใช้: `!alert remove <ticker>` เช่น `!alert remove NVDA`")
             return
@@ -333,7 +328,26 @@ async def cmd_alert(ctx, action: str = "list", ticker: str = "", target_price: s
             alerts.save_user_alerts(all_alerts)
         await ctx.send(f"🗑️ ล้างรายการแจ้งเตือนทั้งหมดของคุณ ({ctx.author.display_name}) เรียบร้อยแล้ว")
     else:
-        await ctx.send("⚠️ คำสั่งย่อยไม่ถูกต้อง: ใช้ `!alert list`, `!alert set <ticker> <price>`, หรือ `!alert rm <ticker>`")
+        # รองรับการพิมพ์/วางแบบสั้น เช่น !alert MSFT 435, TSM 315
+        combined = f"{action} {args}".strip()
+        if alerts.parse_alert_pairs(combined):
+            loop = asyncio.get_running_loop()
+            _, msg = await loop.run_in_executor(config._executor, alerts.add_user_alerts_batch, user_id, ctx.channel.id, combined)
+            await ctx.send(msg)
+        else:
+            await ctx.send("⚠️ คำสั่งย่อยไม่ถูกต้อง: ใช้ `!alert list`, `!alert set <ticker> <price>`, หรือ `!alert rm <ticker>`")
+
+
+@commands.command(name="alert_set")
+async def cmd_alert_set(ctx, *, args: str = ""):
+    if not args.strip():
+        await ctx.send("⚠️ วิธีใช้: วางคำสั่งได้เลย เช่น `/alert_set MSFT 435` หรือวางหลายบรรทัดพร้อมกัน")
+        return
+    loop = asyncio.get_running_loop()
+    _, msg = await loop.run_in_executor(
+        config._executor, alerts.add_user_alerts_batch, str(ctx.author.id), ctx.channel.id, args
+    )
+    await ctx.send(msg)
 
 
 @commands.command(name="help")
@@ -364,7 +378,7 @@ async def cmd_sync(ctx):
 PREFIX_COMMANDS = (
     cmd_status, cmd_restart, cmd_playbook, cmd_wl, cmd_add, cmd_remove, cmd_clear,
     cmd_scan, cmd_check, cmd_price, cmd_history, cmd_compare, cmd_macro,
-    cmd_portfolio, cmd_alert, cmd_help, cmd_sync,
+    cmd_portfolio, cmd_alert, cmd_alert_set, cmd_help, cmd_sync,
 )
 
 

@@ -522,6 +522,28 @@ class TestLogicFixes(unittest.TestCase):
         self.assertIn("MSFT", sim)
         self.assertNotIn("NVDA", sim)
 
+    def test_dca_sim_value_ranking_links_daily_results(self):
+        import scan_stocks
+        h = {
+            "NVDA": {"shares": 2.0, "avg_cost_usd": 190.0, "total_cost_usd": 380.0, "current_price_usd": 140.0, "current_value_usd": 280.0, "pnl_pct": -26.32, "weight_pct": 18.0},
+            "MSFT": {"shares": 0.1, "avg_cost_usd": 480.0, "total_cost_usd": 48.0, "current_price_usd": 450.0, "current_value_usd": 45.0, "pnl_pct": -6.25, "weight_pct": 2.9},
+        }
+        results = [
+            {"ticker": "NVDA", "score": 45, "rsi": 36.0, "override": True, "entry_info": {"buy_zone_str": "$135-$138"}},
+            {"ticker": "MSFT", "score": 72, "rsi": 27.2, "override": False, "amd_sweep": True, "entry_info": {"buy_zone_str": "$440-$448"}},
+        ]
+        sim_lines = scan_stocks.format_dca_simulation(h, 1081, 33.93, results=results)
+        sim = "\n".join(sim_lines)
+        # MSFT should rank #1 due to high cost reduction, low weight, and Oversold+AMD setup (while NVDA is override-locked)
+        self.assertTrue(sim_lines[1].startswith("  1. ถัว MSFT"))
+        self.assertIn("คะแนน 72", sim)
+        self.assertIn("RSI 27.2 Oversold", sim)
+        self.assertIn("พอร์ต 2.9% ->", sim)
+        self.assertIn("⚠️ติดล็อก", sim)
+        self.assertIn("💡 โฟกัส 100% (MSFT)", sim)
+        self.assertIn("โซนตั้งรับวันนี้: $440-$448", sim)
+        self.assertIn("⚖️ แบ่ง 2 ไม้ (50/50)", sim)
+
     def test_quant_enhancements_atr_vdu_and_rr(self):
         import scan_stocks
         import pandas as pd
@@ -1041,6 +1063,37 @@ class TestLogicFixes(unittest.TestCase):
                     discord_bot._supabase_last_synced_hash.update(prev_hashes)
                     discord_bot._supabase_sync_dirty = prev_dirty
                     discord_bot._supabase_write_seq = prev_seq
+
+    def test_batch_copy_paste_alert_parsing_and_add(self):
+        """Test copy-paste alert parsing (slash-style lines, commas, operators, thousand commas) and batch add"""
+        slash_paste = "/alert_set MSFT 435\n/alert_set TSM 315\n/alert_set GOOGL 260\n/alert_set VOO 635"
+        self.assertEqual(
+            discord_bot.parse_alert_pairs(slash_paste),
+            [("MSFT", 435.0), ("TSM", 315.0), ("GOOGL", 260.0), ("VOO", 635.0)],
+        )
+
+        mixed_paste = "- NVDA <= $1,245.50, $AAPL >= 200; BRK.B: 450.25"
+        self.assertEqual(
+            discord_bot.parse_alert_pairs(mixed_paste),
+            [("NVDA", 1245.5), ("AAPL", 200.0), ("BRK-B", 450.25)],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            alert_file = os.path.join(tmpdir, "user_alerts.json")
+            with patch.object(discord_bot._config, "USER_ALERT_FILE", alert_file):
+                cnt, msg = discord_bot.add_user_alerts_batch(
+                    "test_user_999", 123456789, slash_paste, current_price=500.0
+                )
+                self.assertEqual(cnt, 4)
+                self.assertIn("4/4", msg)
+                saved = discord_bot.load_user_alerts().get("test_user_999", [])
+                self.assertEqual(len(saved), 4)
+                by_sym = {a["symbol"]: a for a in saved}
+                self.assertEqual(by_sym["MSFT"]["condition"], "lte")
+                self.assertEqual(by_sym["VOO"]["condition"], "gte")
+
+        self.assertEqual(discord_bot.bot.command_prefix, ("!", "/"))
+        self.assertIsNotNone(discord_bot.bot.get_command("alert_set"))
 
 if __name__ == '__main__':
     unittest.main()

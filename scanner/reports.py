@@ -45,8 +45,38 @@ def determine_scan_phase() -> str:
         return "trading"
 
 
-def format_dca_simulation(portfolio_holdings, cash_thb, fx_thb=33.67, skip_symbols=()):
-    """จำลองผลหลังถัวเฉลี่ย (DCA Simulator) สำหรับหุ้นในพอร์ตที่กำลังติดลบ
+def _calc_dca_impact(h, buy_usd, total_port_usd):
+    """คำนวณผลลัพธ์หลังเติมเงิน buy_usd เข้าหุ้น 1 ตัว"""
+    sh = float(h.get('shares', 0))
+    avg_c = float(h.get('avg_cost_usd', 0))
+    old_cost = float(h.get('total_cost_usd', round(sh * avg_c, 2)))
+    curr_p = float(h.get('current_price_usd', avg_c))
+    old_pct = float(h.get('pnl_pct', 0))
+    cur_val = float(h.get('current_value_usd') or (sh * curr_p))
+    old_weight = float(h.get('weight_pct') or ((cur_val / total_port_usd * 100) if total_port_usd > 0 else 0.0))
+
+    add_sh = buy_usd / curr_p
+    new_sh = sh + add_sh
+    new_cost = old_cost + buy_usd
+    new_avg = new_cost / new_sh if new_sh > 0 else avg_c
+    new_val = new_sh * curr_p
+    new_pct = ((new_val - new_cost) / new_cost * 100) if new_cost > 0 else 0.0
+    new_weight = ((cur_val + buy_usd) / (total_port_usd + buy_usd) * 100) if (total_port_usd + buy_usd) > 0 else old_weight
+    return {
+        'curr_p': curr_p,
+        'avg_c': avg_c,
+        'old_pct': old_pct,
+        'old_weight': old_weight,
+        'add_sh': add_sh,
+        'new_avg': new_avg,
+        'new_pct': new_pct,
+        'new_weight': new_weight,
+        'loss_reduction': new_pct - old_pct,
+    }
+
+
+def format_dca_simulation(portfolio_holdings, cash_thb, fx_thb=33.67, skip_symbols=(), results=None):
+    """จำลองผลหลังถัวเฉลี่ย (Value-Ranked DCA Simulator) เชื่อมข้อมูลเทคนิควันนั้นกับน้ำหนักพอร์ต
     skip_symbols: หุ้นที่ติดกฎห้ามซื้อเพิ่ม (เช่น กลุ่มชิปเกินเพดาน) จะไม่ถูกแนะนำให้ถัว"""
     if not portfolio_holdings or cash_thb < 50:
         return []
@@ -55,31 +85,95 @@ def format_dca_simulation(portfolio_holdings, cash_thb, fx_thb=33.67, skip_symbo
     buy_usd = round(tranche_thb / fx, 2)
     if buy_usd <= 0:
         return []
+
+    total_port_usd = sum(
+        float(h.get('current_value_usd') or (float(h.get('shares', 0)) * float(h.get('current_price_usd', 0))))
+        for h in portfolio_holdings.values()
+    )
     red_items = [
         (sym, h) for sym, h in portfolio_holdings.items()
         if sym not in skip_symbols
         and float(h.get('pnl_pct', 0)) < -1.0 and float(h.get('current_price_usd', 0)) > 0
     ]
-    red_items.sort(key=lambda x: float(x[1].get('pnl_pct', 0)))
     if not red_items:
         return []
-    sim_lines = [f"\n🧮 จำลองผลหลังถัวเฉลี่ยด้วยเงินสด ({tranche_thb:,.0f} THB ≈ ${buy_usd:.2f} @ {fx:.2f} THB/USD):"]
-    for sym, h in red_items[:4]:
-        sh = float(h.get('shares', 0))
-        avg_c = float(h.get('avg_cost_usd', 0))
-        old_cost = float(h.get('total_cost_usd', round(sh * avg_c, 2)))
-        curr_p = float(h.get('current_price_usd', avg_c))
-        old_pct = float(h.get('pnl_pct', 0))
-        add_sh = buy_usd / curr_p
-        new_sh = sh + add_sh
-        new_cost = old_cost + buy_usd
-        new_avg = new_cost / new_sh if new_sh > 0 else avg_c
-        new_val = new_sh * curr_p
-        new_pct = ((new_val - new_cost) / new_cost * 100) if new_cost > 0 else 0.0
+
+    tech_by_sym = {r['ticker']: r for r in (results or []) if 'ticker' in r}
+    impacts = [(sym, h, _calc_dca_impact(h, buy_usd, total_port_usd)) for sym, h in red_items]
+    max_loss_red = max((imp['loss_reduction'] for _, _, imp in impacts), default=0.0)
+
+    ranked = []
+    for sym, h, imp in impacts:
+        eff_score = (imp['loss_reduction'] / max_loss_red * 40.0) if max_loss_red > 0 else 0.0
+        headroom_score = max(0.0, 30.0 * (1.0 - imp['old_weight'] / 20.0))
+        if imp['new_weight'] > 20.0:
+            headroom_score -= (imp['new_weight'] - 20.0) * 2.0
+
+        r = tech_by_sym.get(sym)
+        tech_score = 0.0
+        if r:
+            tech_score = (float(r.get('score', 50)) / 100.0) * 18.0
+            rsi_val = float(r.get('rsi', 50))
+            if rsi_val < 35:
+                tech_score += 6.0
+            elif rsi_val < 45:
+                tech_score += 3.0
+            if r.get('amd_sweep'):
+                tech_score += 3.0
+            if r.get('bullish_divergence'):
+                tech_score += 3.0
+            if r.get('bullish_fvg'):
+                tech_score += 2.0
+            tech_score = min(30.0, tech_score)
+            if r.get('override'):
+                tech_score -= 25.0
+
+        value_score = eff_score + headroom_score + tech_score
+        ranked.append((value_score, sym, h, imp, r))
+
+    ranked.sort(key=lambda x: (-x[0], x[3]['old_pct']))
+
+    sim_lines = [f"\n🧮 จำลองผลหลังถัวเฉลี่ยคุ้มสุดวันนี้ ({tranche_thb:,.0f} THB ≈ ${buy_usd:.2f} @ {fx:.2f} THB/USD):"]
+    for idx, (_, sym, _, imp, r) in enumerate(ranked[:4], 1):
+        ctx_parts = []
+        if r:
+            ctx_parts.append(f"คะแนน {r.get('score', 0)}")
+            rsi_val = float(r.get('rsi', 0))
+            rsi_tag = " Oversold" if rsi_val < 35 else (" Overbought" if rsi_val > 70 else "")
+            ctx_parts.append(f"RSI {rsi_val:.1f}{rsi_tag}")
+            if r.get('override'):
+                ctx_parts.append("⚠️ติดล็อก")
+            elif r.get('amd_sweep'):
+                ctx_parts.append("🔥AMD")
+            elif r.get('bullish_divergence'):
+                ctx_parts.append("⚡Div")
+        ctx_str = f" | {' | '.join(ctx_parts)}" if ctx_parts else ""
         sim_lines.append(
-            f"  • ถัว {sym:<5} (@ ${curr_p:.2f}): ได้เพิ่ม +{add_sh:.5f} หุ้น | "
-            f"ทุนเฉลี่ยลด ${avg_c:.2f} -> ${new_avg:.2f} | ขาดทุนลดจาก {old_pct:.2f}% เหลือ {new_pct:.2f}%"
+            f"  {idx}. ถัว {sym:<5} (@ ${imp['curr_p']:.2f}{ctx_str}): ได้เพิ่ม +{imp['add_sh']:.5f} หุ้น | "
+            f"ทุนเฉลี่ยลด ${imp['avg_c']:.2f} -> ${imp['new_avg']:.2f} | "
+            f"ขาดทุนลดจาก {imp['old_pct']:.2f}% เหลือ {imp['new_pct']:.2f}% | "
+            f"พอร์ต {imp['old_weight']:.1f}% -> {imp['new_weight']:.1f}%"
         )
+
+    _, top_sym, _, top_imp, top_r = ranked[0]
+    zone_str = (top_r.get('entry_info') or {}).get('buy_zone_str') if top_r else None
+    zone_note = f" | โซนตั้งรับวันนี้: {zone_str}" if zone_str else ""
+    sim_lines.append(
+        f"  💡 โฟกัส 100% ({top_sym}): เติม ${buy_usd:.2f} ({tranche_thb:,.0f} THB) -> "
+        f"ขาดทุนเหลือ {top_imp['new_pct']:.2f}% | พอร์ต {top_imp['old_weight']:.1f}% -> {top_imp['new_weight']:.1f}%{zone_note}"
+    )
+
+    if len(ranked) >= 2:
+        half_usd = round(buy_usd / 2, 2)
+        if half_usd > 0:
+            _, s1, h1, _, _ = ranked[0]
+            _, s2, h2, _, _ = ranked[1]
+            i1 = _calc_dca_impact(h1, half_usd, total_port_usd)
+            i2 = _calc_dca_impact(h2, half_usd, total_port_usd)
+            sim_lines.append(
+                f"  ⚖️ แบ่ง 2 ไม้ (50/50): {s1} ขาดทุนเหลือ {i1['new_pct']:.2f}% (พอร์ต {i1['new_weight']:.1f}%) + "
+                f"{s2} ขาดทุนเหลือ {i2['new_pct']:.2f}% (พอร์ต {i2['new_weight']:.1f}%)"
+            )
     return sim_lines
 
 
@@ -173,7 +267,7 @@ def generate_morning_report(results, macro, portfolio_holdings, cash_thb, semi_e
             lines.append(
                 f"    {sym:<5}: ทุน ${tot_c_item:.2f} (${avg_c_str} x {sh_str} หุ้น) | ตอนนี้ ${cur_v:.2f} ({h.get('weight_pct', 0):.1f}% ของพอร์ต) | {s_sign}${s_pnl:.2f} ({s_sign}{s_pct:.2f}%)"
             )
-        lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else ()))
+        lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else (), results=results))
 
     lines.append("\n📌 สรุปสั้น ๆ รอบเช้า (07:00 น.):")
     lines.append("  • ตลาดปิดแล้ว รอบนี้แค่ดูภาพรวมเฉย ๆ ยังไม่ได้สั่งซื้ออะไร")
@@ -259,7 +353,7 @@ def generate_prep_report(results, macro, portfolio_holdings, cash_thb, semi_expo
         )
 
     if portfolio_holdings:
-        lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else ()))
+        lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else (), results=results))
 
     lines.append("\n📌 สรุปสั้น ๆ รอบค่ำ:")
     lines.append("  • เช็กราคาก่อนตลาดเปิด ถ้าตัวไหนเข้าโซนค่อยตั้ง Limit Order รอไว้")
@@ -358,6 +452,6 @@ def generate_trading_report(results, macro, portfolio_holdings, cash_thb, semi_e
             report_lines.append(
                 f"    {sym:<5}: ทุนรวม ${tot_c_item:.2f} (ทุน/หุ้น ${avg_c_str} x {sh_str} หุ้น) | มูลค่า ${cur_v:.2f} (พอร์ต {h.get('weight_pct', 0):.1f}%) | P/L {s_sign}${s_pnl:.2f} ({s_sign}{s_pct:.2f}%)"
             )
-        report_lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else ()))
+        report_lines.extend(format_dca_simulation(portfolio_holdings, cash_thb, macro.get('fx_thb', 33.67), skip_symbols=SEMI_TICKERS if semi_exposure >= semi_cap else (), results=results))
 
     return "\n".join(report_lines)
