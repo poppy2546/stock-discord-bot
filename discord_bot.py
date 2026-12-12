@@ -52,8 +52,8 @@ from bot.portfolio import (
 import bot.alerts as _alerts
 from bot.alerts import (
     add_user_alert, add_user_alerts_batch, build_alerts_embed,
-    detect_emergency_signals, load_user_alerts, parse_alert_pairs,
-    remove_user_alert, save_user_alerts,
+    detect_emergency_signals, get_us_market_state, load_user_alerts,
+    parse_alert_pairs, remove_user_alert, save_user_alerts,
 )
 import bot.embeds as _embeds
 from bot.embeds import (
@@ -320,12 +320,16 @@ def _extract_price_and_change(data: dict) -> dict | None:
         if len(closes) >= 2:
             curr = float(closes.iloc[-1])
             prev = float(closes.iloc[-2])
+            try:
+                bar_date = closes.index[-1].strftime("%Y-%m-%d")
+            except Exception:
+                bar_date = None
             if curr > 0 and prev > 0:
-                return {"price": curr, "change_pct": ((curr - prev) / prev) * 100.0}
+                return {"price": curr, "change_pct": ((curr - prev) / prev) * 100.0, "bar_date": bar_date}
     tech = data.get("tech") or {}
     curr = float(tech.get("price") or 0)
     if curr > 0:
-        return {"price": curr, "change_pct": 0.0}
+        return {"price": curr, "change_pct": 0.0, "bar_date": None}
     return None
 
 
@@ -433,52 +437,74 @@ async def check_price_alerts_task():
                 except Exception as ex:
                     print(f"Error sending alert notification for {sym} to {uid}: {ex}")
 
-        # Emergency Detector: Flash Move (±5% stock / ±2.5% ETF) & VIX Panic (>=28 or +15%)
-        today_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-        if today_key not in _emergency_notified_by_day:
-            _emergency_notified_by_day.clear()
-            _emergency_notified_by_day[today_key] = set()
-        notified_today = _emergency_notified_by_day[today_key]
-        vix_info = _extract_price_and_change(fetched_dict.get("^VIX"))
+        # Emergency Detector: only during US regular trading hours + fresh trading-day bar + persistent dedup (survives restarts)
+        market_open, ny_date = _alerts.get_us_market_state()
+        if market_open:
+            if ny_date not in _emergency_notified_by_day:
+                _emergency_notified_by_day.clear()
+                _emergency_notified_by_day[ny_date] = set()
+            notified_today = _emergency_notified_by_day[ny_date]
+            vix_info = _extract_price_and_change(fetched_dict.get("^VIX"))
 
-        for uid, pdata in user_portfolios.items():
-            uid_str = str(uid)
-            if uid_str in _storage._SUPABASE_IGNORED_UIDS or not uid_str.isdigit():
-                continue
-            holdings = pdata.get("holdings") or {}
-            user_changes = {}
-            for sym in holdings.keys():
-                info = _extract_price_and_change(fetched_dict.get(sym))
-                if info:
-                    user_changes[sym] = info
-            emergencies = _alerts.detect_emergency_signals(user_changes, vix_info=vix_info)
-            fresh = []
-            for sig in emergencies:
-                dedup_key = f"{uid_str}:{sig['kind']}:{sig['symbol']}"
-                if dedup_key not in notified_today:
-                    notified_today.add(dedup_key)
-                    fresh.append(sig)
-            if fresh:
-                lines = []
-                for sig in fresh:
-                    if sig["kind"] == "VIX_PANIC":
-                        lines.append(f"• **^VIX** พุ่งแตะ **{sig['price']:.2f}** (`{sig['change_pct']:+.2f}%`) — ตลาดผันผวนสูง")
-                    elif sig["kind"] == "FLASH_DROP":
-                        lines.append(f"• **{sig['symbol']}** ร่วงแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
-                    else:
-                        lines.append(f"• **{sig['symbol']}** พุ่งแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
-                em_embed = discord.Embed(
-                    title="🚨 แจ้งเตือนฉุกเฉิน (Emergency Market Move)",
-                    description="\n".join(lines),
-                    color=0xE74C3C,
+            persisted_updates: dict[str, list[str]] = {}
+            for uid, pdata in user_portfolios.items():
+                uid_str = str(uid)
+                if uid_str in _storage._SUPABASE_IGNORED_UIDS or not uid_str.isdigit():
+                    continue
+                holdings = pdata.get("holdings") or {}
+                user_changes = {}
+                for sym in holdings.keys():
+                    info = _extract_price_and_change(fetched_dict.get(sym))
+                    if info:
+                        user_changes[sym] = info
+                emergencies = _alerts.detect_emergency_signals(
+                    user_changes, vix_info=vix_info, expected_bar_date=ny_date
                 )
-                em_embed.set_footer(text="ตรวจจับอัตโนมัติ (หุ้น ±5% / ETF ±2.5% / VIX ≥ 28 หรือ +15%) • แจ้งสูงสุด 1 ครั้ง/วัน/เหตุการณ์")
-                try:
-                    user = await bot.fetch_user(int(uid_str))
-                    if user:
-                        await user.send(content=f"<@{uid_str}> 🚨 **ตรวจพบความเคลื่อนไหวฉุกเฉินในพอร์ต!**", embed=em_embed)
-                except Exception as em_err:
-                    print(f"Could not send emergency DM to {uid_str}: {em_err}")
+                persisted_set = set((pdata.get("emergency_sent") or {}).get(ny_date, []))
+                fresh = []
+                for sig in emergencies:
+                    sig_tag = f"{sig['kind']}:{sig['symbol']}"
+                    dedup_key = f"{uid_str}:{sig_tag}"
+                    if dedup_key not in notified_today and sig_tag not in persisted_set:
+                        notified_today.add(dedup_key)
+                        persisted_set.add(sig_tag)
+                        fresh.append(sig)
+                if fresh:
+                    persisted_updates[uid_str] = sorted(persisted_set)
+                    lines = []
+                    for sig in fresh:
+                        if sig["kind"] == "VIX_PANIC":
+                            lines.append(f"• **^VIX** พุ่งแตะ **{sig['price']:.2f}** (`{sig['change_pct']:+.2f}%`) — ตลาดผันผวนสูง")
+                        elif sig["kind"] == "FLASH_DROP":
+                            lines.append(f"• **{sig['symbol']}** ร่วงแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
+                        else:
+                            lines.append(f"• **{sig['symbol']}** พุ่งแรง **{sig['change_pct']:+.2f}%** (ล่าสุด `${sig['price']:.2f}`)")
+                    em_embed = discord.Embed(
+                        title="🚨 แจ้งเตือนฉุกเฉิน (Emergency Market Move)",
+                        description="\n".join(lines),
+                        color=0xE74C3C,
+                    )
+                    em_embed.set_footer(text=f"ตรวจจับเฉพาะช่วงตลาดสหรัฐฯ เปิด ({ny_date}) • แจ้งสูงสุด 1 ครั้ง/วัน/เหตุการณ์")
+                    try:
+                        user = await bot.fetch_user(int(uid_str))
+                        if user:
+                            await user.send(content=f"<@{uid_str}> 🚨 **ตรวจพบความเคลื่อนไหวฉุกเฉินในพอร์ต!**", embed=em_embed)
+                    except Exception as em_err:
+                        print(f"Could not send emergency DM to {uid_str}: {em_err}")
+
+            if persisted_updates:
+                with _config._file_lock:
+                    latest_ports = _portfolio.load_user_portfolios() or {}
+                    for uid_str, tags in persisted_updates.items():
+                        entry = latest_ports.get(uid_str) or user_portfolios.get(uid_str) or {}
+                        em_map = dict(entry.get("emergency_sent") or {})
+                        em_map[ny_date] = sorted(set(em_map.get(ny_date, [])) | set(tags))
+                        # Keep only the latest 3 trading days to keep payload tiny
+                        for old_day in sorted(em_map.keys())[:-3]:
+                            em_map.pop(old_day, None)
+                        entry["emergency_sent"] = em_map
+                        latest_ports[uid_str] = entry
+                    _portfolio.save_user_portfolios(latest_ports)
 
         _market_data.trim_memory()
     except Exception as e:

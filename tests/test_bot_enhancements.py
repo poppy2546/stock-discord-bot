@@ -1122,5 +1122,26 @@ class TestLogicFixes(unittest.TestCase):
             [],
         )
 
+        # Stale bar_date must be ignored when expected_bar_date is provided
+        stale = {
+            "NVDA": {"price": 125.57, "change_pct": -5.46, "bar_date": "2026-12-10"},
+            "AVGO": {"price": 350.80, "change_pct": 8.72, "bar_date": "2026-12-11"},
+        }
+        fresh_only = discord_bot.detect_emergency_signals(stale, expected_bar_date="2026-12-11")
+        self.assertEqual([s["symbol"] for s in fresh_only], ["AVGO"])
+
+        # US market hours gate: Fri 11:00 ET = open, Sat 01:50 ET = closed
+        import datetime
+        open_flag, ny_d1 = discord_bot.get_us_market_state(
+            datetime.datetime(2026, 12, 11, 16, 0, tzinfo=datetime.timezone.utc)
+        )
+        self.assertTrue(open_flag)
+        self.assertEqual(ny_d1, "2026-12-11")
+        closed_flag, ny_d2 = discord_bot.get_us_market_state(
+            datetime.datetime(2026, 12, 12, 6, 50, tzinfo=datetime.timezone.utc)
+        )
+        self.assertFalse(closed_flag)
+        self.assertEqual(ny_d2, "2026-12-12")
+
 if __name__ == '__main__':
     unittest.main()

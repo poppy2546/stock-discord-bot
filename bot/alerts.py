@@ -22,27 +22,58 @@ EMERGENCY_VIX_LEVEL = 28.0
 EMERGENCY_VIX_SPIKE_PCT = 15.0
 
 
+def get_us_market_state(now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
+    """Return (is_open, ny_date_str) for US regular trading hours (Mon-Fri 09:30-16:15 ET)."""
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    ny_now = None
+    try:
+        from zoneinfo import ZoneInfo
+        ny_now = now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        try:
+            import pytz
+            ny_now = now.astimezone(pytz.timezone("America/New_York"))
+        except Exception:
+            # Fallback EST (UTC-5) if tzdata/pytz unavailable
+            ny_now = now.astimezone(datetime.timezone(datetime.timedelta(hours=-5)))
+    ny_date = ny_now.strftime("%Y-%m-%d")
+    minutes = ny_now.hour * 60 + ny_now.minute
+    is_open = (0 <= ny_now.weekday() <= 4) and (9 * 60 + 30 <= minutes <= 16 * 60 + 15)
+    return is_open, ny_date
+
+
 def detect_emergency_signals(
     price_changes: dict[str, dict],
     vix_info: dict | None = None,
+    expected_bar_date: str | None = None,
 ) -> list[dict]:
-    """Detect sudden emergency moves: stock ±5%, ETF ±2.5%, or VIX panic (>=28 or +15%)."""
+    """Detect sudden emergency moves: stock ±5%, ETF ±2.5%, or VIX panic (>=28 or +15%).
+    When expected_bar_date is provided, skips any quote whose bar_date does not match (prevents stale-bar false alarms).
+    """
     signals: list[dict] = []
     if vix_info:
-        vix_p = float(vix_info.get("price") or 0)
-        vix_chg = float(vix_info.get("change_pct") or 0)
-        if vix_p >= EMERGENCY_VIX_LEVEL or vix_chg >= EMERGENCY_VIX_SPIKE_PCT:
-            signals.append({
-                "kind": "VIX_PANIC",
-                "symbol": "^VIX",
-                "price": round(vix_p, 2),
-                "change_pct": round(vix_chg, 2),
-                "threshold_pct": EMERGENCY_VIX_SPIKE_PCT,
-            })
+        vix_bar = vix_info.get("bar_date")
+        if not expected_bar_date or not vix_bar or vix_bar == expected_bar_date:
+            vix_p = float(vix_info.get("price") or 0)
+            vix_chg = float(vix_info.get("change_pct") or 0)
+            if vix_p >= EMERGENCY_VIX_LEVEL or vix_chg >= EMERGENCY_VIX_SPIKE_PCT:
+                signals.append({
+                    "kind": "VIX_PANIC",
+                    "symbol": "^VIX",
+                    "price": round(vix_p, 2),
+                    "change_pct": round(vix_chg, 2),
+                    "threshold_pct": EMERGENCY_VIX_SPIKE_PCT,
+                    "bar_date": vix_bar or expected_bar_date,
+                })
 
     move_signals: list[dict] = []
     for sym, info in (price_changes or {}).items():
         if not info:
+            continue
+        bar_date = info.get("bar_date")
+        if expected_bar_date and bar_date and bar_date != expected_bar_date:
             continue
         price = float(info.get("price") or 0)
         chg = float(info.get("change_pct") or 0)
@@ -56,6 +87,7 @@ def detect_emergency_signals(
                 "price": round(price, 2),
                 "change_pct": round(chg, 2),
                 "threshold_pct": threshold,
+                "bar_date": bar_date or expected_bar_date,
             })
 
     move_signals.sort(key=lambda s: abs(s["change_pct"]), reverse=True)
