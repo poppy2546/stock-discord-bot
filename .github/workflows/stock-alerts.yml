@@ -1,0 +1,59 @@
+name: US Stock Alerts
+
+on:
+  schedule:
+    # Runs every 15 minutes Mon-Fri covering both US EDT (13:30-20:15 UTC) and EST (14:30-21:15 UTC).
+    # scripts/run_github_alerts.py checks America/New_York market hours to skip when closed.
+    - cron: "*/15 13-22 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (do not send Discord webhook or update Supabase)"
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: "Run even if US market is currently closed"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: us-stock-alerts
+  cancel-in-progress: false
+
+jobs:
+  check-alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Run stock alerts checker
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_OWNER_ID: ${{ secrets.DISCORD_OWNER_ID }}
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          python scripts/run_github_alerts.py $ARGS
