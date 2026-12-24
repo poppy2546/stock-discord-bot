@@ -13,6 +13,9 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+# bot.config validates DISCORD_BOT_TOKEN at import time; Actions only posts via Webhook.
+os.environ.setdefault("DISCORD_BOT_TOKEN", "github-actions-webhook-only")
+
 import bot.config as config  # noqa: E402, F401 - initializes .env & certifi SSL
 import yfinance as yf  # noqa: E402
 import bot.alerts as alerts  # noqa: E402
