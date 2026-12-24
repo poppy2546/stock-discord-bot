@@ -1,8 +1,9 @@
 """GitHub Actions price alert & emergency move notifier.
 
 Checks active user price alerts and portfolio emergency moves against live
-Yahoo Finance quotes, sends Discord Webhook embeds, and persists triggered /
-emergency dedup state back to Supabase so local bot and Actions stay in sync.
+Yahoo Finance quotes, sends private Discord DM embeds via Bot REST API, and
+persists triggered / emergency dedup state back to Supabase so local bot and
+Actions stay in sync.
 """
 import argparse
 import json
@@ -13,8 +14,9 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-# bot.config validates DISCORD_BOT_TOKEN at import time; Actions only posts via Webhook.
-os.environ.setdefault("DISCORD_BOT_TOKEN", "github-actions-webhook-only")
+# bot.config validates DISCORD_BOT_TOKEN at import time; allow --dry-run without token.
+_PLACEHOLDER_TOKEN = "dry-run-placeholder"
+os.environ.setdefault("DISCORD_BOT_TOKEN", _PLACEHOLDER_TOKEN)
 
 import bot.config as config  # noqa: E402, F401 - initializes .env & certifi SSL
 import yfinance as yf  # noqa: E402
@@ -86,24 +88,63 @@ def _fetch_latest_quotes(symbols: list[str]) -> dict[str, dict]:
     return quotes
 
 
-def _send_webhook_embed(webhook_url: str, content: str, embed: dict) -> bool:
-    if not discord_notifier._is_valid_discord_webhook_url(webhook_url):
-        print("⚠️ Invalid or missing DISCORD_WEBHOOK_URL; skipping webhook send.", flush=True)
+def _send_dm_embed(recipient_id: str, content: str, embed: dict, bot_token: str) -> bool:
+    if not bot_token or bot_token == _PLACEHOLDER_TOKEN:
+        print("⚠️ Missing DISCORD_BOT_TOKEN; skipping DM send.", flush=True)
         return False
+    target_id = str(recipient_id or "").strip()
+    if not target_id.isdigit():
+        target_id = (os.getenv("DISCORD_OWNER_ID") or "").strip()
+    if not target_id.isdigit():
+        print(f"⚠️ Invalid Discord recipient_id ({recipient_id}); skipping DM send.", flush=True)
+        return False
+
     headers = {
+        "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
         "User-Agent": "StockAdvisorBot-Actions/1.0",
     }
-    payload = {"content": content, "embeds": [embed]}
-    res = discord_notifier._post_discord_json(webhook_url, payload, headers)
-    return res is not None
+    try:
+        ch = discord_notifier._post_discord_json(
+            "https://discord.com/api/v10/users/@me/channels",
+            {"recipient_id": target_id},
+            headers,
+        )
+        channel_id = (ch or {}).get("id")
+        if not channel_id:
+            print(f"❌ Failed to open DM channel for {target_id}", flush=True)
+            return False
+        res = discord_notifier._post_discord_json(
+            f"https://discord.com/api/v10/channels/{channel_id}/messages",
+            {"content": content, "embeds": [embed]},
+            headers,
+        )
+        return res is not None
+    except Exception as e:
+        print(f"❌ Failed to send Discord DM to {target_id}: {e}", flush=True)
+        return False
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run US stock alerts via GitHub Actions.")
-    parser.add_argument("--dry-run", action="store_true", help="Do not send webhooks or write state.")
+    parser.add_argument("--dry-run", action="store_true", help="Do not send DMs or write state.")
     parser.add_argument("--force", action="store_true", help="Run even when US market is closed.")
+    parser.add_argument("--test-dm", action="store_true", help="Send a test DM to DISCORD_OWNER_ID.")
     args = parser.parse_args()
+
+    bot_token = (os.getenv("DISCORD_BOT_TOKEN") or "").strip()
+    owner_id = (os.getenv("DISCORD_OWNER_ID") or "").strip()
+
+    if args.test_dm:
+        embed = {
+            "title": "✅ ทดสอบแจ้งเตือนแชทส่วนตัว (GitHub Actions)",
+            "description": "ระบบแจ้งเตือนราคาหุ้นเปลี่ยนมาส่งเข้า **DM ส่วนตัว** เรียบร้อยแล้ว จะไม่ส่งเข้าห้องสาธารณะ",
+            "color": 0x3498DB,
+            "footer": {"text": "Stock Advisor • GitHub Actions DM Test"},
+        }
+        ok = True if args.dry_run else _send_dm_embed(owner_id, "🔔 **ทดสอบการส่งแจ้งเตือนเข้าแชทส่วนตัว**", embed, bot_token)
+        print(json.dumps({"test_dm": True, "dry_run": args.dry_run, "sent": ok}, ensure_ascii=False))
+        return 0 if ok else 1
 
     market_open, ny_date = alerts.get_us_market_state()
     if not market_open and not args.force:
@@ -138,7 +179,6 @@ def main() -> int:
                 port_syms.add(sym)
 
     quotes = _fetch_latest_quotes(list(active_syms | port_syms | {"^VIX"}))
-    webhook_url = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
 
     # 1. Check price target alerts
     triggered_by_user: dict[str, list[dict]] = {}
@@ -182,12 +222,11 @@ def main() -> int:
             "color": 0x2ECC71,
             "footer": {"text": f"Stock Advisor • GitHub Actions ({ny_date})"},
         }
-        mention = f"<@{uid_str}> " if uid_str.isdigit() else ""
-        content = f"{mention}🔔 **หุ้นแตะราคาเป้าหมาย {len(hits)} รายการ!**"
+        content = f"🔔 **หุ้นแตะราคาเป้าหมาย {len(hits)} รายการ!**"
         if args.dry_run:
             sent_alert_count += len(hits)
         else:
-            if _send_webhook_embed(webhook_url, content, embed):
+            if _send_dm_embed(uid_str, content, embed, bot_token):
                 for h in hits:
                     h["item_ref"]["triggered"] = True
                 alerts_modified = True
@@ -237,12 +276,11 @@ def main() -> int:
             "color": 0xE74C3C,
             "footer": {"text": f"ตรวจจับช่วงตลาดสหรัฐฯ เปิด ({ny_date}) • แจ้งสูงสุด 1 ครั้ง/วัน/เหตุการณ์"},
         }
-        mention = f"<@{uid_str}> " if str(uid_str).isdigit() else ""
-        content = f"{mention}🚨 **ตรวจพบความเคลื่อนไหวฉุกเฉินในพอร์ต!**"
+        content = "🚨 **ตรวจพบความเคลื่อนไหวฉุกเฉินในพอร์ต!**"
         if args.dry_run:
             sent_emergency_count += len(fresh)
         else:
-            if _send_webhook_embed(webhook_url, content, embed):
+            if _send_dm_embed(uid_str, content, embed, bot_token):
                 persisted_updates[str(uid_str)] = sorted(persisted_set)
                 sent_emergency_count += len(fresh)
 

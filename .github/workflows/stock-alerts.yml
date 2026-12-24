@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run (do not send Discord webhook or update Supabase)"
+        description: "Dry run (do not send Discord DM or update Supabase)"
         required: false
         default: false
         type: boolean
@@ -16,6 +16,11 @@ on:
         description: "Run even if US market is currently closed"
         required: false
         default: true
+        type: boolean
+      test_dm:
+        description: "Send a test DM to DISCORD_OWNER_ID"
+        required: false
+        default: false
         type: boolean
 
 permissions:
@@ -46,7 +51,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_OWNER_ID: ${{ secrets.DISCORD_OWNER_ID }}
         run: |
           ARGS=""
@@ -55,5 +60,8 @@ jobs:
           fi
           if [ "${{ inputs.force }}" = "true" ]; then
             ARGS="$ARGS --force"
+          fi
+          if [ "${{ inputs.test_dm }}" = "true" ]; then
+            ARGS="$ARGS --test-dm"
           fi
           python scripts/run_github_alerts.py $ARGS
